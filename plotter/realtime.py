@@ -12,9 +12,15 @@ from matplotlib.figure import Figure
 from matplotlib.axes import Axes
 import numpy as np
 import matplotlib.font_manager as fm
+from matplotlib.widgets import Button
 
 from config import PLOT_UPDATE_INTERVAL, PLOT_WINDOW_SIZE, PLOT_TIME_WINDOW
 from utils.logger import init_logger
+try:
+    from statsmodels.nonparametric.smoothers_lowess import lowess
+    _HAS_LOWESS = True
+except Exception:
+    _HAS_LOWESS = False
 
 
 class Plotter:
@@ -37,8 +43,11 @@ class Plotter:
         # 図と軸の初期化
         self.fig: Optional[Figure] = None
         self.ax: Optional[Axes] = None
-        self.line: Optional[plt.Line2D] = None
+        self.raw_line: Optional[plt.Line2D] = None
+        self.loess_line: Optional[plt.Line2D] = None
         self.ani: Optional[animation.FuncAnimation] = None
+        self.reset_button_ax = None
+        self.reset_button: Optional[Button] = None
         
         # 統計情報表示用テキスト
         self.stats_text: Optional[plt.Text] = None
@@ -59,12 +68,13 @@ class Plotter:
         """プロットの初期設定"""
         self.fig, self.ax = plt.subplots()
         self.ax.set_xlabel('Time (seconds)')
-        self.ax.set_ylabel('Smoothed IBI (ms)')
-        self.ax.set_title('Real-time Smoothed IBI Data (5-minute window)')
+        self.ax.set_ylabel('IBI (ms)')
+        self.ax.set_title('Real-time IBI with LOESS (5-minute window)')
         self.ax.grid(True, alpha=0.3)
         
-        # 初期データでラインを作成
-        self.line, = self.ax.plot([], [], 'b-', linewidth=2, label='Smoothed IBI')
+        # 初期データでラインを作成（生データとLOESS）
+        self.raw_line, = self.ax.plot([], [], 'b-', linewidth=1.2, alpha=0.6, label='IBI (raw)')
+        self.loess_line, = self.ax.plot([], [], 'r-', linewidth=2.0, label='IBI (LOESS)')
         
         # 自動調整を有効にする（Y軸のみ）
         self.ax.set_autoscale_on(True)
@@ -93,6 +103,14 @@ class Plotter:
         
         self.ax.legend()
         self.fig.tight_layout()
+
+        # リセットボタン
+        try:
+            self.reset_button_ax = self.fig.add_axes([0.86, 0.72, 0.1, 0.06])
+            self.reset_button = Button(self.reset_button_ax, 'Reset')
+            self.reset_button.on_clicked(self._on_reset_clicked)
+        except Exception as e:
+            self.logger.warning(f"リセットボタン作成エラー: {e}")
         
     def update(self, timestamp: float, smoothed_ibi: float) -> None:
         """
@@ -100,7 +118,7 @@ class Plotter:
         
         Args:
             timestamp: タイムスタンプ（秒）
-            smoothed_ibi: 平滑化されたIBI値（ミリ秒）
+            smoothed_ibi: IBI値（ミリ秒）
         """
         with self.lock:
             self.data.append((timestamp, smoothed_ibi))
@@ -110,7 +128,7 @@ class Plotter:
             self.data = [(ts, ibi) for ts, ibi in self.data 
                         if current_time - ts <= PLOT_TIME_WINDOW]
                 
-        self.logger.debug(f"描画データを更新: timestamp={timestamp}s, smoothed_ibi={smoothed_ibi}ms")
+        self.logger.debug(f"描画データを更新: timestamp={timestamp}s, ibi={smoothed_ibi}ms")
         if len(self.data) % 5 == 0:  # 5データごとにログ出力
             self.logger.info(f"データ蓄積状況: {len(self.data)}件, 最新IBI: {smoothed_ibi}ms")
             if len(self.data) > 0:
@@ -120,7 +138,7 @@ class Plotter:
                 relative_times = [ts - first_ts for ts in all_timestamps]
                 self.logger.info(f"IBI範囲: {min(all_ibis):.1f}-{max(all_ibis):.1f}ms, 相対時間範囲: {min(relative_times):.1f}-{max(relative_times):.1f}s")
         
-    def _update_plot(self, frame) -> Tuple[plt.Line2D, plt.Text]:
+    def _update_plot(self, frame) -> Tuple[plt.Line2D, plt.Line2D, plt.Text]:
         """
         アニメーション用の更新関数
         
@@ -132,7 +150,7 @@ class Plotter:
         """
         with self.lock:
             if not self.data:
-                return self.line, self.stats_text
+                return self.raw_line, self.loess_line, self.stats_text
                 
             # データを分離
             if len(self.data) > 0:
@@ -152,8 +170,28 @@ class Plotter:
             if len(timestamps) > 0:
                 self.logger.debug(f"描画データ: {len(timestamps)}件, 相対時間範囲: {min(timestamps):.1f}-{max(timestamps):.1f}s, IBI範囲: {min(ibis):.1f}-{max(ibis):.1f}ms")
             
-            # ラインを更新
-            self.line.set_data(timestamps, ibis)
+            # 生データラインを更新
+            self.raw_line.set_data(timestamps, ibis)
+
+            # LOESS ラインを更新
+            if _HAS_LOWESS and len(ibis) >= 5:
+                max_points = 800
+                if len(ibis) > max_points:
+                    idx = np.linspace(0, len(ibis) - 1, max_points).astype(int)
+                    tx = np.array(timestamps, dtype=float)[idx]
+                    y = np.array(ibis, dtype=float)[idx]
+                else:
+                    tx = np.array(timestamps, dtype=float)
+                    y = np.array(ibis, dtype=float)
+                try:
+                    frac = min(0.2, max(0.05, 30.0 / max(len(y), 1)))
+                    loess_y = lowess(y, tx, frac=frac, return_sorted=False)
+                    self.loess_line.set_data(tx, loess_y)
+                except Exception as e:
+                    self.logger.warning(f"LOESS計算エラー: {e}")
+                    self.loess_line.set_data([], [])
+            else:
+                self.loess_line.set_data([], [])
             
             # 軸の範囲を調整
             if len(timestamps) > 0:
@@ -186,7 +224,29 @@ class Plotter:
                 
                 self.stats_text.set_text(stats_str)
                 
-        return self.line, self.stats_text
+        return self.raw_line, self.loess_line, self.stats_text
+
+    def _on_reset_clicked(self, event) -> None:
+        """リセットボタン押下時の処理"""
+        self.logger.info("リセットボタンが押されました。データと軸を初期化します。")
+        with self.lock:
+            # データをクリア
+            self.data.clear()
+            # ラインをクリア
+            if self.raw_line is not None:
+                self.raw_line.set_data([], [])
+            if self.loess_line is not None:
+                self.loess_line.set_data([], [])
+            # 軸をリセット
+            if self.ax is not None:
+                self.ax.set_xlim(0, PLOT_TIME_WINDOW)
+                self.ax.relim()
+                self.ax.autoscale_view(scaley=True, scalex=False)
+        # 即時再描画
+        try:
+            self.fig.canvas.draw_idle()
+        except Exception:
+            pass
         
     def start(self) -> None:
         """リアルタイム描画を開始"""

@@ -1,0 +1,16 @@
+# リアルタイムIBIデータ受信・描画システム 依存関係
+
+# シリアル通信
+pyserial>=3.5
+
+# データ処理・数値計算
+numpy>=1.21.0
+
+# リアルタイム描画
+matplotlib>=3.5.0
+
+# 型ヒント（Python 3.7以下で必要）
+typing-extensions>=4.0.0 
+
+# loess 平滑化
+statsmodels>=0.13.0
